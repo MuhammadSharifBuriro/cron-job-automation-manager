@@ -1,0 +1,4 @@
+# Force LF line endings for shell scripts, even when checked out on Windows.
+# (CRLF line endings make bash fail with: /usr/bin/env: 'bash\r': No such file)
+*.sh   text eol=lf
+*.md   text eol=lf
