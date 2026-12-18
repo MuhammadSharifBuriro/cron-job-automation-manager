@@ -32,9 +32,13 @@
 #                          sudo systemctl enable --now crond
 # =============================================================================
 
+# --- Windows safety: if this file was saved with CRLF line endings, fix it and restart ---
+if [[ ${BASH_SOURCE[0]} == "$0" ]] && grep -q $'\r' "$0" 2>/dev/null; then sed -i 's/\r$//' "$0" "$(dirname "$0")/runner.sh" 2>/dev/null; exec bash "$0" "$@"; fi # CRLF fix
+
 # NOTE: no "set -e" on purpose. A cancelled dialog returns a non-zero status and
 # must never terminate the program; every important step checks its own result.
 set -u
+shopt -u patsub_replacement 2>/dev/null   # bash 5.2+: keep "&" literal in ${var//x/&y}
 
 # =============================================================================
 #  1. CONFIGURATION
@@ -329,6 +333,27 @@ parse_job_line() {
     return 0
 }
 
+# no_jobs_message <text> : tells the user there are no jobs; if the crontab holds
+# CRONMGR lines that cannot be read (damaged), shows them instead of an empty list.
+no_jobs_message() {
+    local l bad=0 first=""
+    for l in "${LINES[@]}"; do
+        if [[ $l == *"$TAG"* ]] && ! parse_job_line "$l"; then
+            (( bad++ )); [[ -z $first ]] && first=$l
+        fi
+    done
+    if (( bad > 0 )); then
+        gui_warning "$bad job line(s) in your crontab are damaged and cannot be read (probably created by an older or Windows-CRLF version).
+
+First damaged line:
+$first
+
+Fix: open a terminal, run  crontab -r  (removes ALL cron jobs) and add your jobs again."
+    else
+        gui_info "$1"
+    fi
+}
+
 # collect_jobs : scans LINES and fills J_IDX / J_ID / J_SCHED / J_CMD
 collect_jobs() {
     local i
@@ -385,15 +410,84 @@ last_run_status() {
 }
 
 # =============================================================================
-#  7. INPUT DIALOGS (with validation loops)
+#  7. INPUT DIALOGS (friendly choices + validation loops)
 # =============================================================================
-# prompt_schedule <default> : asks until a valid schedule is entered.
-# Prints the normalized schedule. Returns 1 if the user cancels.
-prompt_schedule() {
+# describe_schedule "<5 fields>" : plain-English meaning of common schedules
+describe_schedule() {
+    local -a f
+    local m h d mo w n time
+    local -a days=(Sunday Monday Tuesday Wednesday Thursday Friday Saturday Sunday)
+    local -a months=("" January February March April May June July August September October November December)
+    local num='^[0-9]+$' step='^\*/([0-9]+)$'
+    read -r -a f <<< "$1"
+    m=${f[0]:-}; h=${f[1]:-}; d=${f[2]:-}; mo=${f[3]:-}; w=${f[4]:-}
+
+    if [[ $m == "*" && $h == "*" && $d == "*" && $mo == "*" && $w == "*" ]]; then
+        printf 'every minute'
+    elif [[ $m =~ $step && $h == "*" && $d == "*" && $mo == "*" && $w == "*" ]]; then
+        n=${BASH_REMATCH[1]}
+        if (( n == 1 )); then printf 'every minute'; else printf 'every %s minutes' "$n"; fi
+    elif [[ $m =~ $num && $h == "*" && $d == "*" && $mo == "*" && $w == "*" ]]; then
+        printf 'every hour at minute %s' "$((10#$m))"
+    elif [[ $m =~ $num && $h =~ $num && $mo == "*" ]]; then
+        time=$(printf '%02d:%02d' "$((10#$h))" "$((10#$m))")
+        if   [[ $d == "*" && $w == "*" ]];      then printf 'every day at %s' "$time"
+        elif [[ $d == "*" && $w =~ $num ]];     then printf 'every %s at %s' "${days[$((10#$w))]}" "$time"
+        elif [[ $d =~ $num && $w == "*" ]];     then printf 'on day %s of every month at %s' "$((10#$d))" "$time"
+        else printf 'custom schedule'; fi
+    elif [[ $m =~ $num && $h =~ $num && $d =~ $num && $mo =~ $num && $w == "*" && $((10#$mo)) -ge 1 && $((10#$mo)) -le 12 ]]; then
+        printf 'every year on %s %s at %02d:%02d' "$((10#$d))" "${months[$((10#$mo))]}" "$((10#$h))" "$((10#$m))"
+    else
+        printf 'custom schedule'
+    fi
+}
+
+# ask_time : asks for HH:MM (24 h) and prints "<minute> <hour>". Returns 1 on cancel.
+ask_time() {
+    local value default=${1:-09:00} hh mm
+    while true; do
+        value=$(zenity --entry --title="$APP_TITLE - Time" --width=420 \
+            --text="At what time should it run?
+Use 24-hour format HH:MM   (09:00 = 9 AM, 14:30 = 2:30 PM)" \
+            --entry-text="$default" 2>/dev/null) || return 1
+        value=${value//[[:space:]]/}
+        if [[ $value =~ ^([0-9]{1,2}):([0-9]{2})$ ]]; then
+            hh=$((10#${BASH_REMATCH[1]})); mm=$((10#${BASH_REMATCH[2]}))
+            if (( hh <= 23 && mm <= 59 )); then printf '%s %s' "$mm" "$hh"; return 0; fi
+        fi
+        gui_error "Invalid time '$value'. Please use HH:MM, for example 09:00 or 14:30."
+        default=$value
+    done
+}
+
+# ask_weekday : prints the cron weekday number (0=Sunday ... 6=Saturday)
+ask_weekday() {
+    local day
+    day=$(zenity --list --radiolist --title="$APP_TITLE - Day of the week" --width=360 --height=400 \
+        --text="On which day of the week?" --column="" --column="Day" \
+        TRUE Monday FALSE Tuesday FALSE Wednesday FALSE Thursday FALSE Friday \
+        FALSE Saturday FALSE Sunday 2>/dev/null) || return 1
+    case $day in
+        Sunday) printf 0 ;;  Monday) printf 1 ;;   Tuesday) printf 2 ;;  Wednesday) printf 3 ;;
+        Thursday) printf 4 ;; Friday) printf 5 ;;  Saturday) printf 6 ;;  *) return 1 ;;
+    esac
+}
+
+# ask_date <text> : shows a CALENDAR and prints "<day> <month>" of the picked date
+ask_date() {
+    local out
+    out=$(zenity --calendar --title="$APP_TITLE - Pick a date" --text="$1" \
+        --date-format="%Y-%m-%d" 2>/dev/null) || return 1
+    [[ $out =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})$ ]] || return 1
+    printf '%s %s' "$((10#${BASH_REMATCH[3]}))" "$((10#${BASH_REMATCH[2]}))"
+}
+
+# ask_custom_schedule <default> : advanced users type the 5 cron fields
+ask_custom_schedule() {
     local value default=${1:-"*/5 * * * *"}
     while true; do
-        value=$(zenity --entry --title="$APP_TITLE - Schedule" --width=520 \
-            --text="Enter the schedule as 5 fields:
+        value=$(zenity --entry --title="$APP_TITLE - Custom schedule" --width=520 \
+            --text="Type the schedule as 5 fields:
 minute (0-59)  hour (0-23)  day (1-31)  month (1-12)  weekday (0-7)
 
 Examples:   */5 * * * *    (every 5 minutes)
@@ -409,14 +503,55 @@ Examples:   */5 * * * *    (every 5 minutes)
     done
 }
 
+# prompt_schedule [current] : friendly "how often?" chooser. Prints the 5-field
+# schedule. Returns 1 if the user cancels. Cancelling a sub-dialog goes back.
+prompt_schedule() {
+    local current=${1:-} choice value t d dm mo m h first=TRUE
+    local -a rows=("Every minute (good for testing)" "Every 5 minutes" "Every hour"
+                   "Every day at a chosen time" "Every week on a chosen day"
+                   "Every month on a date (pick from calendar)"
+                   "On a chosen date (calendar, repeats every year)" "Custom (type the 5 cron fields)")
+    local -a args=()
+    [[ -n $current ]] && rows=("Keep current: $(describe_schedule "$current")" "${rows[@]}")
+    for choice in "${rows[@]}"; do
+        args+=("$first" "$choice"); first=FALSE
+    done
+
+    while true; do
+        choice=$(zenity --list --radiolist --title="$APP_TITLE - How often?" --width=480 --height=420 \
+            --text="How often should this job run?" --column="" --column="Choose one" \
+            "${args[@]}" 2>/dev/null) || return 1
+        case $choice in
+            "Keep current"*) printf '%s' "$current"; return 0 ;;
+            "Every minute"*) value="* * * * *" ;;
+            "Every 5 minutes") value="*/5 * * * *" ;;
+            "Every hour") value="0 * * * *" ;;
+            "Every day"*)   t=$(ask_time) || continue;                       value="$t * * *" ;;
+            "Every week"*)  d=$(ask_weekday) || continue; t=$(ask_time) || continue; value="$t * * $d" ;;
+            "Every month"*) dm=$(ask_date "Pick a date. Only its DAY number is used; the job repeats on that day every month.") || continue
+                            read -r d _ <<< "$dm"; t=$(ask_time) || continue
+                            read -r m h <<< "$t"; value="$m $h $d * *" ;;
+            "On a chosen"*) dm=$(ask_date "Pick the date the job should run (it repeats on this date every year).") || continue
+                            read -r d mo <<< "$dm"; t=$(ask_time) || continue
+                            read -r m h <<< "$t"; value="$m $h $d $mo *" ;;
+            "Custom"*)      value=$(ask_custom_schedule "$current") || continue ;;
+            *) continue ;;                                  # nothing selected
+        esac
+        if validate_schedule "$value"; then
+            printf '%s' "$value"; return 0
+        fi
+        gui_error "Invalid schedule: $VALIDATION_ERROR"
+    done
+}
+
 # prompt_command <default> <allow_browse: yes|no> : asks until the command is valid.
 prompt_command() {
     local value default=${1:-""} browse=${2:-no} how file
     if [[ $browse == yes ]]; then
         how=$(zenity --list --radiolist --title="$APP_TITLE - Command" --width=420 --height=260 \
-            --text="How do you want to choose the command?" \
-            --column="" --column="Choice" --hide-header \
-            TRUE "Type a command / script path" FALSE "Browse for a script file" 2>/dev/null) || return 1
+            --text="What should the job run?" \
+            --column="" --column="Choose one" \
+            TRUE "Browse for a script file" FALSE "Type a command / script path" 2>/dev/null) || return 1
         if [[ $how == "Browse for a script file" ]]; then
             file=$(zenity --file-selection --title="Select the script to schedule" 2>/dev/null) || return 1
             default=$file
@@ -424,7 +559,7 @@ prompt_command() {
     fi
     while true; do
         value=$(zenity --entry --title="$APP_TITLE - Command" --width=620 \
-            --text="Enter the full path of the script or command (arguments allowed):" \
+            --text="Command to run (full path of the script; arguments are allowed after it):" \
             --entry-text="$default" 2>/dev/null) || return 1
         value=$(normalize_spaces "$value")
         if validate_command "$value"; then
@@ -435,18 +570,25 @@ prompt_command() {
     done
 }
 
+# build_job_rows : fills ROWS with 5 columns per job (ID, Runs, Schedule, Command, Last run)
+ROWS=()
+build_job_rows() {
+    local k
+    ROWS=()
+    for k in "${!J_ID[@]}"; do
+        ROWS+=("${J_ID[k]}" "$(describe_schedule "${J_SCHED[k]}")" "${J_SCHED[k]}" "${J_CMD[k]}" "$(last_run_status "${J_ID[k]}")")
+    done
+}
+
 # select_job <title> <text> : shows the job list, prints the chosen ID.
 select_job() {
-    local -a args=()
-    local k choice
-    for k in "${!J_ID[@]}"; do
-        args+=("${J_ID[k]}" "${J_SCHED[k]}" "${J_CMD[k]}" "$(last_run_status "${J_ID[k]}")")
-    done
-    choice=$(zenity --list --title="$1" --text="$2" --width=950 --height=420 \
-        --column="ID" --column="Schedule" --column="Command" --column="Last run" \
-        "${args[@]}" 2>/dev/null) || return 1
+    local choice
+    build_job_rows
+    choice=$(zenity --list --title="$1" --text="$2" --width=1050 --height=420 \
+        --column="ID" --column="Runs" --column="Schedule" --column="Command" --column="Last run" \
+        "${ROWS[@]}" 2>/dev/null) || return 1
     if [[ -z $choice ]]; then
-        gui_info "Please select a job first."
+        gui_info "Please click on a job first, then press OK."
         return 1
     fi
     printf '%s' "$choice"
@@ -468,7 +610,14 @@ add_job() {
         return
     fi
 
+    gui_confirm "Please check the job before saving:
+
+Runs: $(describe_schedule "$schedule")
+Schedule: $schedule
+Command: $cmd" "Add job" || { log_msg INFO "ADD cancelled at review"; return; }
+
     id=$(next_job_id)
+    if ! [[ $id =~ ^[0-9]+$ ]]; then gui_error "Internal error: could not create a job ID. Nothing was saved."; return; fi
     backup_crontab || return
     LINES+=("$(build_line "$id" "$schedule" "$cmd")")
     save_crontab || return
@@ -477,7 +626,7 @@ add_job() {
     log_msg ACTION "ADD job #$id schedule='$schedule' command='$cmd'"
     gui_info "Job #$id was added.
 
-Schedule: $schedule
+Runs: $(describe_schedule "$schedule")
 Command: $cmd"
 }
 
@@ -486,7 +635,7 @@ edit_job() {
     local id pos schedule cmd dup
     load_crontab || return
     collect_jobs
-    if (( ${#J_ID[@]} == 0 )); then gui_info "There are no jobs to edit."; return; fi
+    if (( ${#J_ID[@]} == 0 )); then no_jobs_message "There are no jobs to edit."; return; fi
 
     id=$(select_job "$APP_TITLE - Edit job" "Select the job you want to edit:") \
         || { log_msg INFO "EDIT cancelled"; return; }
@@ -504,6 +653,12 @@ edit_job() {
         return
     fi
 
+    gui_confirm "Save these changes to job #$id?
+
+Runs: $(describe_schedule "$schedule")
+Schedule: $schedule
+Command: $cmd" "Save" || { log_msg INFO "EDIT #$id cancelled at review"; return; }
+
     backup_crontab || return
     LINES[J_IDX[pos]]=$(build_line "$id" "$schedule" "$cmd")
     save_crontab || return
@@ -517,7 +672,7 @@ remove_job() {
     local id pos
     load_crontab || return
     collect_jobs
-    if (( ${#J_ID[@]} == 0 )); then gui_info "There are no jobs to remove."; return; fi
+    if (( ${#J_ID[@]} == 0 )); then no_jobs_message "There are no jobs to remove."; return; fi
 
     id=$(select_job "$APP_TITLE - Remove job" "Select the job you want to remove:") \
         || { log_msg INFO "REMOVE cancelled"; return; }
@@ -539,19 +694,15 @@ Command: ${J_CMD[pos]}" "Remove" || { log_msg INFO "REMOVE #$id cancelled"; retu
 
 # ---- 4) VIEW JOBS ------------------------------------------------------------
 view_jobs() {
-    local -a args=()
-    local k
     load_crontab || return
     collect_jobs
-    if (( ${#J_ID[@]} == 0 )); then gui_info "No jobs are scheduled yet."; return; fi
+    if (( ${#J_ID[@]} == 0 )); then no_jobs_message "No jobs are scheduled yet. Choose 'Add a new job' first."; return; fi
 
-    for k in "${!J_ID[@]}"; do
-        args+=("${J_ID[k]}" "${J_SCHED[k]}" "${J_CMD[k]}" "$(last_run_status "${J_ID[k]}")")
-    done
+    build_job_rows
     zenity --list --title="$APP_TITLE - Scheduled jobs" \
-        --text="${#J_ID[@]} scheduled job(s):" --width=950 --height=420 --ok-label="Close" \
-        --column="ID" --column="Schedule" --column="Command" --column="Last run" \
-        "${args[@]}" > /dev/null 2>&1
+        --text="${#J_ID[@]} scheduled job(s):" --width=1050 --height=420 --ok-label="Close" \
+        --column="ID" --column="Runs" --column="Schedule" --column="Command" --column="Last run" \
+        "${ROWS[@]}" > /dev/null 2>&1
     log_msg INFO "VIEW jobs (${#J_ID[@]} jobs)"
 }
 
@@ -613,12 +764,12 @@ main_menu() {
     while true; do
         choice=$(zenity --list --title="$APP_TITLE" --width=460 --height=380 \
             --text="Select an action:" --column="No." --column="Action" --hide-header \
-            1 "Add job" \
-            2 "Edit job" \
-            3 "Remove job" \
+            1 "Add a new job" \
+            2 "Edit a job" \
+            3 "Remove a job" \
             4 "View scheduled jobs" \
-            5 "Execution log (job results)" \
-            6 "Manager log (actions and errors)" \
+            5 "View execution log (job results)" \
+            6 "View manager log (actions and errors)" \
             7 "Exit" 2>/dev/null) || break        # window closed / Cancel = exit
 
         case $choice in
