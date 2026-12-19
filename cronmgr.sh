@@ -74,6 +74,13 @@ log_msg() {
 # =============================================================================
 #  3. GUI HELPERS (thin wrappers around zenity)
 # =============================================================================
+# zen : runs zenity and keeps its own error messages in logs/zenity_errors.log
+# (so a dialog that fails to open can be diagnosed with: cat logs/zenity_errors.log)
+zen() {
+    mkdir -p "$LOG_DIR" 2>/dev/null
+    zenity "$@" 2>> "$LOG_DIR/zenity_errors.log"
+}
+
 # zenity treats --text as Pango markup, so < > & must be escaped.
 escape_markup() {
     local s=$1
@@ -84,24 +91,24 @@ escape_markup() {
 # Error dialog + entry in cronmgr.log
 gui_error() {
     log_msg ERROR "$1"
-    zenity --error --title="$APP_TITLE - Error" --width=450 \
+    zen --error --title="$APP_TITLE - Error" --width=450 \
         --text="$(escape_markup "$1")" 2>/dev/null
 }
 
 gui_info() {
-    zenity --info --title="$APP_TITLE" --width=400 \
+    zen --info --title="$APP_TITLE" --width=400 \
         --text="$(escape_markup "$1")" 2>/dev/null
 }
 
 gui_warning() {
     log_msg WARN "$1"
-    zenity --warning --title="$APP_TITLE - Warning" --width=450 \
+    zen --warning --title="$APP_TITLE - Warning" --width=450 \
         --text="$(escape_markup "$1")" 2>/dev/null
 }
 
 # Yes/No question. Returns 0 for the OK button.
 gui_confirm() {   # $1 = text, $2 = OK button label
-    zenity --question --title="$APP_TITLE" --width=450 \
+    zen --question --title="$APP_TITLE" --width=450 \
         --ok-label="${2:-Yes}" --cancel-label="Cancel" \
         --text="$(escape_markup "$1")" 2>/dev/null
 }
@@ -374,15 +381,23 @@ job_position() {
     return 1
 }
 
-# next_job_id : highest ID in the crontab or in the ID file, plus one.
+# next_job_id : sets NEW_ID = highest ID (crontab or ID file) + 1.
 # The ID file stops an ID from being reused after a job was removed.
+# (Sets a global variable instead of printing, so no sub-shell is needed.)
+NEW_ID=""
 next_job_id() {
-    local max=0 id saved=0
-    for id in "${J_ID[@]}"; do (( 10#$id > max )) && max=$(( 10#$id )); done
-    [[ -f $ID_FILE ]] && saved=$(< "$ID_FILE")
-    [[ $saved =~ ^[0-9]+$ ]] || saved=0
-    (( saved > max )) && max=$saved
-    printf '%s' $(( max + 1 ))
+    local max=0 k v saved=0
+    for k in "${!J_ID[@]}"; do
+        v=${J_ID[$k]}
+        if [[ $v =~ ^[0-9]+$ ]] && (( 10#$v > max )); then max=$(( 10#$v )); fi
+    done
+    if [[ -r $ID_FILE ]]; then
+        read -r saved < "$ID_FILE" || true
+        saved=${saved//[^0-9]/}                    # keep digits only
+        [[ -n $saved ]] || saved=0
+    fi
+    if (( 10#$saved > max )); then max=$(( 10#$saved )); fi
+    NEW_ID=$(( max + 1 ))
 }
 
 # duplicate_of <schedule> <command> [ignore_id] : prints the ID of an existing
@@ -446,7 +461,7 @@ describe_schedule() {
 ask_time() {
     local value default=${1:-09:00} hh mm
     while true; do
-        value=$(zenity --entry --title="$APP_TITLE - Time" --width=420 \
+        value=$(zen --entry --title="$APP_TITLE - Time" --width=420 \
             --text="At what time should it run?
 Use 24-hour format HH:MM   (09:00 = 9 AM, 14:30 = 2:30 PM)" \
             --entry-text="$default" 2>/dev/null) || return 1
@@ -463,8 +478,8 @@ Use 24-hour format HH:MM   (09:00 = 9 AM, 14:30 = 2:30 PM)" \
 # ask_weekday : prints the cron weekday number (0=Sunday ... 6=Saturday)
 ask_weekday() {
     local day
-    day=$(zenity --list --radiolist --title="$APP_TITLE - Day of the week" --width=360 --height=400 \
-        --text="On which day of the week?" --column="" --column="Day" \
+    day=$(zen --list --radiolist --title="$APP_TITLE - Day of the week" --width=360 --height=400 \
+        --text="On which day of the week?" --column="Select" --column="Day" \
         TRUE Monday FALSE Tuesday FALSE Wednesday FALSE Thursday FALSE Friday \
         FALSE Saturday FALSE Sunday 2>/dev/null) || return 1
     case $day in
@@ -476,7 +491,7 @@ ask_weekday() {
 # ask_date <text> : shows a CALENDAR and prints "<day> <month>" of the picked date
 ask_date() {
     local out
-    out=$(zenity --calendar --title="$APP_TITLE - Pick a date" --text="$1" \
+    out=$(zen --calendar --title="$APP_TITLE - Pick a date" --text="$1" \
         --date-format="%Y-%m-%d" 2>/dev/null) || return 1
     [[ $out =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})$ ]] || return 1
     printf '%s %s' "$((10#${BASH_REMATCH[3]}))" "$((10#${BASH_REMATCH[2]}))"
@@ -486,7 +501,7 @@ ask_date() {
 ask_custom_schedule() {
     local value default=${1:-"*/5 * * * *"}
     while true; do
-        value=$(zenity --entry --title="$APP_TITLE - Custom schedule" --width=520 \
+        value=$(zen --entry --title="$APP_TITLE - Custom schedule" --width=520 \
             --text="Type the schedule as 5 fields:
 minute (0-59)  hour (0-23)  day (1-31)  month (1-12)  weekday (0-7)
 
@@ -518,8 +533,8 @@ prompt_schedule() {
     done
 
     while true; do
-        choice=$(zenity --list --radiolist --title="$APP_TITLE - How often?" --width=480 --height=420 \
-            --text="How often should this job run?" --column="" --column="Choose one" \
+        choice=$(zen --list --radiolist --title="$APP_TITLE - How often?" --width=480 --height=420 \
+            --text="How often should this job run?" --column="Select" --column="Choose one" \
             "${args[@]}" 2>/dev/null) || return 1
         case $choice in
             "Keep current"*) printf '%s' "$current"; return 0 ;;
@@ -544,22 +559,15 @@ prompt_schedule() {
     done
 }
 
-# prompt_command <default> <allow_browse: yes|no> : asks until the command is valid.
+# prompt_command <default> : asks for the command / script path (typed) until it is valid.
 prompt_command() {
-    local value default=${1:-""} browse=${2:-no} how file
-    if [[ $browse == yes ]]; then
-        how=$(zenity --list --radiolist --title="$APP_TITLE - Command" --width=420 --height=260 \
-            --text="What should the job run?" \
-            --column="" --column="Choose one" \
-            TRUE "Browse for a script file" FALSE "Type a command / script path" 2>/dev/null) || return 1
-        if [[ $how == "Browse for a script file" ]]; then
-            file=$(zenity --file-selection --title="Select the script to schedule" 2>/dev/null) || return 1
-            default=$file
-        fi
-    fi
+    local value default=${1:-""}
     while true; do
-        value=$(zenity --entry --title="$APP_TITLE - Command" --width=620 \
-            --text="Command to run (full path of the script; arguments are allowed after it):" \
+        value=$(zen --entry --title="$APP_TITLE - Command" --width=620 \
+            --text="Type the full path of the script (or command) to run.
+Arguments are allowed after it.
+
+Example:   /home/user/backup.sh" \
             --entry-text="$default" 2>/dev/null) || return 1
         value=$(normalize_spaces "$value")
         if validate_command "$value"; then
@@ -584,7 +592,7 @@ build_job_rows() {
 select_job() {
     local choice
     build_job_rows
-    choice=$(zenity --list --title="$1" --text="$2" --width=1050 --height=420 \
+    choice=$(zen --list --title="$1" --text="$2" --width=1050 --height=420 \
         --column="ID" --column="Runs" --column="Schedule" --column="Command" --column="Last run" \
         "${ROWS[@]}" 2>/dev/null) || return 1
     if [[ -z $choice ]]; then
@@ -601,7 +609,7 @@ select_job() {
 add_job() {
     local schedule cmd id dup
     schedule=$(prompt_schedule "") || { log_msg INFO "ADD cancelled"; return; }
-    cmd=$(prompt_command "" yes)   || { log_msg INFO "ADD cancelled"; return; }
+    cmd=$(prompt_command "")       || { log_msg INFO "ADD cancelled"; return; }
 
     load_crontab || return
     collect_jobs
@@ -616,8 +624,12 @@ Runs: $(describe_schedule "$schedule")
 Schedule: $schedule
 Command: $cmd" "Add job" || { log_msg INFO "ADD cancelled at review"; return; }
 
-    id=$(next_job_id)
-    if ! [[ $id =~ ^[0-9]+$ ]]; then gui_error "Internal error: could not create a job ID. Nothing was saved."; return; fi
+    next_job_id
+    id=$NEW_ID
+    if ! [[ $id =~ ^[0-9]+$ ]]; then
+        log_msg WARN "next_job_id gave '$id'; using a time-based ID instead"
+        id=$(date +%s)                             # safe fallback: always numeric and unique
+    fi
     backup_crontab || return
     LINES+=("$(build_line "$id" "$schedule" "$cmd")")
     save_crontab || return
@@ -642,7 +654,7 @@ edit_job() {
     pos=$(job_position "$id") || { gui_error "Job #$id was not found."; return; }
 
     schedule=$(prompt_schedule "${J_SCHED[pos]}") || { log_msg INFO "EDIT #$id cancelled"; return; }
-    cmd=$(prompt_command "${J_CMD[pos]}" no)      || { log_msg INFO "EDIT #$id cancelled"; return; }
+    cmd=$(prompt_command "${J_CMD[pos]}")         || { log_msg INFO "EDIT #$id cancelled"; return; }
 
     if [[ $schedule == "${J_SCHED[pos]}" && $cmd == "${J_CMD[pos]}" ]]; then
         gui_info "Nothing was changed."
@@ -699,7 +711,7 @@ view_jobs() {
     if (( ${#J_ID[@]} == 0 )); then no_jobs_message "No jobs are scheduled yet. Choose 'Add a new job' first."; return; fi
 
     build_job_rows
-    zenity --list --title="$APP_TITLE - Scheduled jobs" \
+    zen --list --title="$APP_TITLE - Scheduled jobs" \
         --text="${#J_ID[@]} scheduled job(s):" --width=1050 --height=420 --ok-label="Close" \
         --column="ID" --column="Runs" --column="Schedule" --column="Command" --column="Last run" \
         "${ROWS[@]}" > /dev/null 2>&1
@@ -716,7 +728,7 @@ show_log() {
     fi
     tmp=$(mktemp) || { gui_error "Cannot create a temporary file."; return; }
     tac "$file" | head -n "$LOG_VIEW_LINES" > "$tmp"
-    zenity --text-info --title="$APP_TITLE - $title (newest first)" \
+    zen --text-info --title="$APP_TITLE - $title (newest first)" \
         --filename="$tmp" --width=1000 --height=520 --ok-label="Close" 2>/dev/null
     rm -f -- "$tmp"
     log_msg INFO "VIEW $title"
@@ -739,13 +751,13 @@ check_environment() {
         return 1
     fi
     if [[ ! -f $RUNNER ]]; then
-        zenity --error --title="$APP_TITLE" --text="runner.sh was not found next to cronmgr.sh:
+        zen --error --title="$APP_TITLE" --text="runner.sh was not found next to cronmgr.sh:
 $RUNNER" 2>/dev/null
         return 1
     fi
     [[ -x $RUNNER ]] || chmod +x "$RUNNER" 2>/dev/null
     if [[ ! -x $RUNNER ]]; then
-        zenity --error --title="$APP_TITLE" --text="runner.sh is not executable. Run: chmod +x $RUNNER" 2>/dev/null
+        zen --error --title="$APP_TITLE" --text="runner.sh is not executable. Run: chmod +x $RUNNER" 2>/dev/null
         return 1
     fi
     mkdir -p "$LOG_DIR" "$BACKUP_DIR" || { echo "ERROR: cannot create log/backup folders" >&2; return 1; }
@@ -762,7 +774,7 @@ main_menu() {
     local choice
     log_msg INFO "Cron Job Automation Manager started (user: $USER)"
     while true; do
-        choice=$(zenity --list --title="$APP_TITLE" --width=460 --height=380 \
+        choice=$(zen --list --title="$APP_TITLE" --width=460 --height=380 \
             --text="Select an action:" --column="No." --column="Action" --hide-header \
             1 "Add a new job" \
             2 "Edit a job" \
